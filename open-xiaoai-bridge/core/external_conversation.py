@@ -237,10 +237,10 @@ class ExternalConversationController:
         # 2. ASR: convert speech to text
         from core.services.audio.asr import ASRService
 
-        _peak, _rms = self._audio_stats(speech_bytes)
+        _peak, _rms, _clip = self._audio_stats(speech_bytes)
         logger.info(
             f"ASR 输入 {len(speech_bytes)} 字节 ≈ {len(speech_bytes) / 32000:.2f}s"
-            f"（峰值 {_peak:.3f}, RMS {_rms:.3f}）",
+            f"（峰值 {_peak:.3f}, RMS {_rms:.3f}, 削顶 {_clip*100:.1f}%）",
             module=self.LOG_MODULE,
         )
         t_turn = self._loop.time()
@@ -253,9 +253,9 @@ class ExternalConversationController:
         if not text:
             # 识别为空：记录音频特征并落盘样本，便于排查「说了话却被判静音」。
             dur = len(speech_bytes) / 32000
-            peak, rms = self._audio_stats(speech_bytes)
+            peak, rms, clip = self._audio_stats(speech_bytes)
             logger.warning(
-                f"ASR 返回空（音频 {dur:.2f}s, 峰值 {peak:.3f}, RMS {rms:.3f}）",
+                f"ASR 返回空（音频 {dur:.2f}s, 峰值 {peak:.3f}, RMS {rms:.3f}, 削顶 {clip*100:.1f}%）",
                 module=self.LOG_MODULE,
             )
             self._dump_debug_audio(speech_bytes)
@@ -726,15 +726,22 @@ class ExternalConversationController:
                 logger.debug(f"Send sound error: {exc}", module=self.LOG_MODULE)
 
     @staticmethod
-    def _audio_stats(pcm: bytes) -> tuple[float, float]:
-        """返回 (峰值, RMS)，归一化到 0-1。用于判断音频是否过轻/全静音。"""
+    def _audio_stats(pcm: bytes) -> tuple[float, float, float]:
+        """返回 (峰值, RMS, 削顶比例)，均归一化到 0-1。
+
+        削顶比例 = 贴近满幅的样本占比。该设备麦克风增益偏高，原始音频常已
+        满幅，削顶会造成语音失真、影响识别，因此单独统计以便判断。
+        """
         try:
             arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
             if not arr.size:
-                return 0.0, 0.0
-            return float(np.abs(arr).max()), float(np.sqrt(np.mean(arr ** 2)))
+                return 0.0, 0.0, 0.0
+            peak = float(np.abs(arr).max())
+            rms = float(np.sqrt(np.mean(arr ** 2)))
+            clip = float(np.mean(np.abs(arr) >= peak * 0.999)) if peak > 0 else 0.0
+            return peak, rms, clip
         except Exception:
-            return 0.0, 0.0
+            return 0.0, 0.0, 0.0
 
     @staticmethod
     def _dump_debug_audio(pcm: bytes, keep: int = 20) -> None:
