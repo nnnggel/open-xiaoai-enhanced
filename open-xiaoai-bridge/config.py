@@ -118,7 +118,7 @@ async def before_wakeup(speaker, text, source, app):
         return None
 
 
-async def after_wakeup(speaker, source=None, session_key=None):
+async def after_wakeup(speaker, source=None, session_key=None, reason=None):
     """
     退出唤醒状态
 
@@ -129,6 +129,9 @@ async def after_wakeup(speaker, source=None, session_key=None):
         - 'qwenpaw': QwenPaw 连续对话退出
     - session_key: 当前 OpenClaw/OpenAI/QwenPaw 后端 session_key
         可据此区分是哪个 Agent 退出，例如播放不同的退出提示语
+    - reason: 退出原因
+        - 'exit'    用户说了退出词（主动让它退下）
+        - 'timeout' 静默超时（它自己退下）
     """
     if source == "openclaw":
         # 示例：退出 OpenClaw 时播放服务端本地结束语
@@ -147,18 +150,23 @@ async def after_wakeup(speaker, source=None, session_key=None):
         #     await speaker.play(text="再见")
         await speaker.play(text="龙虾，再见")
     if source == "openai":
+        # 区分两种退出：用户主动让它退下 vs 它自己静默超时退下
+        bye_text = _env_cfg.get(
+            "EXIT_TEXT_TIMEOUT" if reason == "timeout" else "EXIT_TEXT_KEYWORD",
+            "溜了溜了" if reason == "timeout" else "好，我退下",
+        )
         # 用豆包音色播报，避免和小爱原生音色混在一起
         try:
             from core.services.tts.router import TTSRouter
 
             await TTSRouter.play(
-                "好，我退下",
+                bye_text,
                 configured_provider="doubao_v3",
                 tts_speaker="zh_male_kailangdidi_uranus_bigtts",
                 log_prefix="Prompt",
             )
         except Exception:
-            await speaker.play(text="好，我退下")
+            await speaker.play(text=bye_text)
     if source == "qwenpaw":
         await speaker.play(text="小爪，再见")
     if source == "xiaozhi":
@@ -340,9 +348,9 @@ APP_CONFIG = {
         #   - "local_asr": 使用本地 VAD + SherpaASR
         #   - "xiaoai_asr": 接管小爱原生 ASR 结果
         "input_mode": "local_asr",
-        # session_key 由角色决定（agent:<role>:open-xiaoai-bridge），
+        # session_key 由角色决定（agent:<role>），
         # 这里的值仅作缺省兜底（未配置 ROLES 时使用）。
-        "session_key": "agent:xiahei",
+        "session_key": "agent:main",
         # 不发送厂商专用头
         "session_header": "",
         # 缺省人设（config.env 未配置角色、或角色无 AGENTS.md 时使用）

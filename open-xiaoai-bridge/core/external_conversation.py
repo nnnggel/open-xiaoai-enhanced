@@ -202,7 +202,7 @@ class ExternalConversationController:
             if result in ("exit", "timeout"):
                 if self.uses_xiaoai_asr():
                     await self._stop_xiaoai_native_listening()
-                await self._call_after_wakeup()
+                await self._call_after_wakeup(reason=result)
                 break
             elif result == "error":
                 break
@@ -237,8 +237,10 @@ class ExternalConversationController:
         # 2. ASR: convert speech to text
         from core.services.audio.asr import ASRService
 
+        _peak, _rms = self._audio_stats(speech_bytes)
         logger.info(
-            f"ASR 输入 {len(speech_bytes)} 字节 ≈ {len(speech_bytes) / 32000:.2f}s",
+            f"ASR 输入 {len(speech_bytes)} 字节 ≈ {len(speech_bytes) / 32000:.2f}s"
+            f"（峰值 {_peak:.3f}, RMS {_rms:.3f}）",
             module=self.LOG_MODULE,
         )
         t_turn = self._loop.time()
@@ -249,7 +251,23 @@ class ExternalConversationController:
             module=self.LOG_MODULE,
         )
         if not text:
-            logger.debug("ASR empty, retrying", module=self.LOG_MODULE)
+            # 识别为空：记录音频特征并落盘样本，便于排查「说了话却被判静音」。
+            dur = len(speech_bytes) / 32000
+            peak, rms = self._audio_stats(speech_bytes)
+            logger.warning(
+                f"ASR 返回空（音频 {dur:.2f}s, 峰值 {peak:.3f}, RMS {rms:.3f}）",
+                module=self.LOG_MODULE,
+            )
+            self._dump_debug_audio(speech_bytes)
+            # 有实质音频却识别不出 -> 明确告诉用户，别让他干等到超时退出
+            if dur >= 2.0:
+                try:
+                    await self._stop_recording()
+                    await self._play_tts("没听清，你再说一遍")
+                    await self._start_recording()
+                    await self._play_notify()
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(f"retry prompt failed: {exc}", module=self.LOG_MODULE)
             return "continue"
 
         # 3. Check exit keywords
@@ -707,7 +725,43 @@ class ExternalConversationController:
             except Exception as exc:
                 logger.debug(f"Send sound error: {exc}", module=self.LOG_MODULE)
 
-    async def _call_after_wakeup(self):
+    @staticmethod
+    def _audio_stats(pcm: bytes) -> tuple[float, float]:
+        """返回 (峰值, RMS)，归一化到 0-1。用于判断音频是否过轻/全静音。"""
+        try:
+            arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+            if not arr.size:
+                return 0.0, 0.0
+            return float(np.abs(arr).max()), float(np.sqrt(np.mean(arr ** 2)))
+        except Exception:
+            return 0.0, 0.0
+
+    @staticmethod
+    def _dump_debug_audio(pcm: bytes, keep: int = 20) -> None:
+        """把识别为空的音频存到 ~/.cache，方便事后分析（自动轮转，只留最近 keep 个）。"""
+        try:
+            import time as _t
+            import wave
+            from pathlib import Path
+
+            d = Path.home() / ".cache" / "open-xiaoai-bridge" / "asr-empty"
+            d.mkdir(parents=True, exist_ok=True)
+            files = sorted(d.glob("*.wav"))
+            for old_f in files[: max(0, len(files) - keep + 1)]:
+                try:
+                    old_f.unlink()
+                except OSError:
+                    pass
+            out = d / f"{_t.strftime('%Y%m%d-%H%M%S')}.wav"
+            with wave.open(str(out), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(pcm)
+        except Exception:
+            pass
+
+    async def _call_after_wakeup(self, reason: str | None = None):
         """Call the user-defined after_wakeup hook.
 
         The hook is user-supplied config; guard it so a bug in the callback
@@ -723,6 +777,7 @@ class ExternalConversationController:
                         speaker,
                         source=self.WAKEUP_SOURCE,
                         session_key=self.backend._session_key,
+                        reason=reason,
                     )
                 except Exception as exc:
                     import traceback
