@@ -187,10 +187,16 @@ class ExternalConversationController:
     async def _conversation_loop(self):
         """Run VAD -> ASR -> backend -> TTS turns until exit."""
 
-        # 先开录音和持续读取器，再放提示音：提示音期间麦克风仍收音，
+        # 先开读取器和录音，再放提示音：提示音期间麦克风仍收音，
         # 这样用户一开口，开头音节不会被截断。
-        await self._start_recording()
+        self._audio_revive_left = 2
         self._ensure_asr_reader()
+        await self._start_recording()
+        # 确认音频真的在流（设备端 arecord 有时会卡住，导致整轮静默超时）
+        if not await self._ensure_audio_flow():
+            logger.warning(
+                "录音启动后仍收不到音频，本轮可能无效", module=self.LOG_MODULE
+            )
         await self._play_notify()
         logger.debug("Ready to listen", module=self.LOG_MODULE)
 
@@ -226,6 +232,7 @@ class ExternalConversationController:
         if speech_bytes is None:
             return "timeout"
 
+        self._audio_revive_left = 2
         # 收声后立刻给反馈音（在识别前），避免用户以为没听到
         await self._play_send_sound()
 
@@ -397,6 +404,32 @@ class ExternalConversationController:
             self._asr_stream = None
         self._asr_buf = []
 
+    async def _ensure_audio_flow(self, wait: float = 0.8, retries: int = 3) -> bool:
+        """确认麦克风音频真的在流；没在流就重发 start_recording。
+
+        背景：设备端 arecord 偶发卡死（进程还在、但不再推音频），表现为
+        用户说话却一直检测不到语音，最终静默超时退出。重发启动指令通常能
+        恢复，比重启服务或拔电源轻得多。
+        """
+        for attempt in range(retries + 1):
+            before = sum(len(c) for c in self._asr_buf)
+            await asyncio.sleep(wait)
+            after = sum(len(c) for c in self._asr_buf)
+            if after > before:
+                if attempt:
+                    logger.info(
+                        f"重发 start_recording 后音频恢复（第 {attempt} 次重试）",
+                        module=self.LOG_MODULE,
+                    )
+                return True
+            if attempt < retries:
+                logger.warning(
+                    f"收不到音频，重发 start_recording（第 {attempt + 1}/{retries} 次）",
+                    module=self.LOG_MODULE,
+                )
+                await self._start_recording()
+        return False
+
     async def _wait_for_speech(self, vad) -> bytes | None:
         """Wait for one utterance, slicing it out of the persistent ring buffer.
 
@@ -454,6 +487,18 @@ class ExternalConversationController:
                 module=self.LOG_MODULE,
             )
             vad.pause()
+            # 缓冲区完全没数据 = 音频根本没上来（设备端卡住），
+            # 重发录音指令后继续等，不要让用户白等一轮"溜了溜了"。
+            if total == 0 and getattr(self, "_audio_revive_left", 2) > 0:
+                self._audio_revive_left = getattr(self, "_audio_revive_left", 2) - 1
+                logger.warning(
+                    f"音频未送达，重发 start_recording 后重新等待"
+                    f"（剩余自愈次数 {self._audio_revive_left}）",
+                    module=self.LOG_MODULE,
+                )
+                await self._start_recording()
+                await asyncio.sleep(0.8)
+                return "continue"
             return None
         finally:
             EventManager.on_speech = original_on_speech
