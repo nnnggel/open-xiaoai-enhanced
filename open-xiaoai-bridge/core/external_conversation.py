@@ -438,7 +438,21 @@ class ExternalConversationController:
             vad.resume("speech")
             return await asyncio.wait_for(fut, timeout=self.timeout)
         except asyncio.TimeoutError:
-            logger.debug("VAD timeout, no speech detected", module=self.LOG_MODULE)
+            # 超时说明 VAD 没触发。打印缓冲区和 VAD 状态，区分三种可能：
+            #   缓冲区没数据      -> 音频根本没送上来（设备/连接问题）
+            #   有数据但峰值极低  -> 收音太小（增益/麦克风问题）
+            #   有数据且峰值正常  -> VAD 状态或阈值问题
+            total = sum(len(c) for c in buf)
+            dur = total / 32000
+            peak, rms, clip = self._audio_stats(b"".join(buf)) if total else (0.0, 0.0, 0.0)
+            logger.warning(
+                f"VAD 超时未检测到语音：缓冲区 {dur:.2f}s（峰值 {peak:.3f}, "
+                f"RMS {rms:.3f}, 削顶 {clip*100:.1f}%）, "
+                f"vad.paused={getattr(vad, 'paused', '?')}, "
+                f"vad.target={getattr(vad, 'target', '?')}, "
+                f"vad.threshold={getattr(vad, 'threshold', '?')}",
+                module=self.LOG_MODULE,
+            )
             vad.pause()
             return None
         finally:
