@@ -404,7 +404,9 @@ class ExternalConversationController:
             self._asr_stream = None
         self._asr_buf = []
 
-    async def _ensure_audio_flow(self, wait: float = 0.8, retries: int = 3) -> bool:
+    async def _ensure_audio_flow(
+        self, wait: float = 0.8, retries: int = 3, escalate: bool = True
+    ) -> bool:
         """确认麦克风音频真的在流；没在流就重发 start_recording。
 
         背景：设备端 arecord 偶发卡死（进程还在、但不再推音频），表现为
@@ -428,7 +430,25 @@ class ExternalConversationController:
                     module=self.LOG_MODULE,
                 )
                 await self._start_recording()
-        return False
+
+        # 重发指令无效：客户端进程可能已停止推流但状态卡在「录音中」，
+        # 此时 start_recording 是空操作。杀掉 client 让 init.sh 守护循环
+        # 在 5 秒内拉起一个全新进程（等价于用户拔电源，但快得多）。
+        if not escalate:
+            return False
+        try:
+            logger.warning(
+                "重发录音指令无效，重启设备端 client 进程（守护 5s 内拉起）",
+                module=self.LOG_MODULE,
+            )
+            import open_xiaoai_server
+
+            await open_xiaoai_server.run_shell("killall client", 3000)
+            await asyncio.sleep(7.0)
+            return await self._ensure_audio_flow(wait=0.8, retries=1, escalate=False)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"重启设备端 client 失败: {exc}", module=self.LOG_MODULE)
+            return False
 
     async def _wait_for_speech(self, vad) -> bytes | None:
         """Wait for one utterance, slicing it out of the persistent ring buffer.
