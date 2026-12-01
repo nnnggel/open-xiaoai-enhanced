@@ -507,6 +507,20 @@ class ExternalConversationController:
                 module=self.LOG_MODULE,
             )
             vad.pause()
+            # 语音已经开始（on_speech 已触发，start_idx 有值），只是迟迟等不到
+            # 静音收尾（环境噪音大、或用户停顿短）。这段音频就是用户说的话，
+            # 强制截断送去识别，不要白白丢掉再播「溜了溜了」。
+            if start_idx[0] >= 0:
+                data = b"".join(buf[start_idx[0]:])
+                max_bytes = 12 * 32000  # 最多 12 秒，避免把整段噪音送进去
+                if len(data) > max_bytes:
+                    data = data[-max_bytes:]
+                logger.warning(
+                    f"语音未收尾（vad.target={getattr(vad, 'target', '?')}），"
+                    f"强制截断 {len(data)/32000:.2f}s 送识别",
+                    module=self.LOG_MODULE,
+                )
+                return data
             # 缓冲区完全没数据 = 音频根本没上来（设备端卡住），
             # 重发录音指令后继续等，不要让用户白等一轮"溜了溜了"。
             if total == 0 and getattr(self, "_audio_revive_left", 2) > 0:
