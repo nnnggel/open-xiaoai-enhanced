@@ -6,12 +6,12 @@
 - 打断：系统原生「小爱同学」
 - LLM 可换：DeepSeek、OpenAI、Ollama、vLLM、LM Studio、通义千问、Kimi……只要支持 `/v1/chat/completions`
 
-本仓库包含**被我们深度改造的 server 端**，以及**原样归档的音箱端 client 源码**。
+本仓库包含**被我们深度改造的 server 端**，以及**上游 client 源码 + 一处必要修补**。
 
 | 目录 | 角色 | 运行位置 | 说明 |
 | --- | --- | --- | --- |
 | [`open-xiaoai-bridge/`](./open-xiaoai-bridge) | server | 本机（与音箱同局域网） | Python bridge：VAD→KWS→ASR→LLM→TTS 全链路（**已深度改造**） |
-| [`open-xiaoai-client/`](./open-xiaoai-client) | client（归档） | 音箱（刷机后） | 上游源码快照，**未做任何修改**，仅作留档 |
+| [`open-xiaoai-client/`](./open-xiaoai-client) | client | 音箱（刷机后） | 上游源码 + 1 处录音自愈修补（见下） |
 | [`deploy/`](./deploy) | 部署 | 本机 + 音箱 | launchd 服务配置 + 音箱自启脚本 |
 | [`docs/`](./docs) | 文档 | — | 使用说明、维护说明 |
 | `release/` | 产物 | 本机（**不进 git**） | 编译好的 musl client、刷机固件 |
@@ -22,14 +22,18 @@
 维护，不再提供更新与支持」）。这个 client 是音箱能跑起来的前提——它负责连服务端、上传麦克风
 音频、播放 TTS，一旦上游仓库消失，重新刷机、重编译都会失去依据。
 
-所以这里保存一份**原样快照**（commit `bc3396c`，2026-04-04，已移除其 `.git`）：
+所以这里保存一份快照（上游 commit `bc3396c`，2026-04-04，已移除其 `.git`）：
 
-- **不修改它**：任何定制都在 `open-xiaoai-bridge/`（server 侧）完成
-- **不参与运行**：安装服务端时不会被复制进安装目录
-- **纯备份用途**：将来需要重编 client 或重新刷机时，源码就在手边
+- **只有一处必要修补**：`packages/client-rust/src/services/audio/record.rs` 的录音线程
+  改为「监督任务」——`arecord` 退出或卡死时 1 秒后自动重拉。上游原逻辑是直接停录、
+  等 server 重新下发 `start_recording`，而该指令幂等，与状态回落竞争会被短路成空操作，
+  导致录音永久停摆（表现为「唤醒正常、说话却检测不到、超时退出」）。
+- **不参与服务端安装**：安装 bridge 时不会被复制进安装目录
+- **备份 + 可重建**：将来重编 client 或重新刷机时，源码就在手边
 
-本仓库 `release/client-musl/client` 就是用这份源码编译的（musl 静态交叉编译），
-编译与刷机步骤见 [`docs/维护说明.md`](./docs/维护说明.md#二音箱端open-xiaoai--client)。
+本仓库 `release/client-musl/client` 就是用这份源码编译的（musl 静态交叉编译，
+二进制不进 git），编译与刷机步骤见
+[`docs/维护说明.md`](./docs/维护说明.md#二音箱端open-xiaoai--client)。
 
 ## 架构速览
 
