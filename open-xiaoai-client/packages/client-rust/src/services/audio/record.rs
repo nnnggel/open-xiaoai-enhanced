@@ -75,42 +75,84 @@ impl AudioRecorder {
 
         let requested_config = config.unwrap_or_else(|| (*AUDIO_CONFIG).clone());
         let capture_config = capture_config_for_recording(&requested_config);
-        let mut arecord_thread = spawn_arecord(&capture_config)?;
 
-        let mut stdout = arecord_thread.stdout.take().unwrap();
+        // 录音监督任务：arecord 一旦退出或卡死，自动重新拉起，不再依赖服务端
+        // 重新下发 start_recording（那条路径有竞态，可能被幂等短路成空操作，
+        // 导致录音永久停摆直到重连/重启）。
         let read_thread = tokio::spawn(async move {
+            let inst = AudioRecorder::instance();
             let bytes_per_sample = (capture_config.bits_per_sample.max(8) / 8) as usize;
             let bytes_per_frame = bytes_per_sample * capture_config.channels.max(1) as usize;
-            let target_frames = capture_config.buffer_size.max(1) as usize;
-            let read_frames = capture_config.period_size.max(1) as usize;
-            let target_size = target_frames * bytes_per_frame;
-            let read_size = read_frames * bytes_per_frame;
+            let target_size = capture_config.buffer_size.max(1) as usize * bytes_per_frame;
+            let read_size = capture_config.period_size.max(1) as usize * bytes_per_frame;
 
-            let mut accumulated_data = Vec::with_capacity(target_size * 2);
             let mut buffer = vec![0u8; read_size];
 
             loop {
-                match timeout(Duration::from_millis(500), stdout.read(&mut buffer)).await {
-                    Ok(Ok(size)) if size > 0 => {
-                        accumulated_data.extend_from_slice(&buffer[..size]);
-                        while accumulated_data.len() >= target_size {
-                            let data_to_send =
-                                accumulated_data.drain(..target_size).collect::<Vec<u8>>();
-                            let data_to_send =
-                                transform_stream_chunk(data_to_send, &requested_config, &capture_config);
-                            if !data_to_send.is_empty() {
-                                let _ = on_stream(data_to_send).await;
+                // 服务端已要求停止（stop_recording 先置 Idle，再 abort 本任务）
+                if *inst.state.lock().await == State::Idle {
+                    return;
+                }
+
+                let arecord = match spawn_arecord(&capture_config) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        eprintln!("🔁 arecord 启动失败，1s 后重试: {e}");
+                        None
+                    }
+                };
+                let mut arecord = match arecord {
+                    Some(c) => c,
+                    None => {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                };
+                let mut stdout = match arecord.stdout.take() {
+                    Some(s) => s,
+                    None => {
+                        eprintln!("🔁 arecord 无 stdout，1s 后重试");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                };
+                *inst.arecord_thread.lock().await = Some(arecord);
+
+                let mut accumulated_data = Vec::with_capacity(target_size * 2);
+
+                'read: loop {
+                    match timeout(Duration::from_millis(500), stdout.read(&mut buffer)).await {
+                        Ok(Ok(size)) if size > 0 => {
+                            accumulated_data.extend_from_slice(&buffer[..size]);
+                            while accumulated_data.len() >= target_size {
+                                let data_to_send =
+                                    accumulated_data.drain(..target_size).collect::<Vec<u8>>();
+                                let data_to_send = transform_stream_chunk(
+                                    data_to_send,
+                                    &requested_config,
+                                    &capture_config,
+                                );
+                                if !data_to_send.is_empty() {
+                                    let _ = on_stream(data_to_send).await;
+                                }
                             }
                         }
+                        _ => break 'read,
                     }
-                    _ => break,
                 }
-            }
 
-            let _ = AudioRecorder::instance().stop_recording().await;
+                // arecord 退出/卡死：清句柄，稍后自动重拉
+                if let Some(mut c) = inst.arecord_thread.lock().await.take() {
+                    let _ = timeout(Duration::from_millis(100), c.kill()).await;
+                }
+                if *inst.state.lock().await == State::Idle {
+                    return;
+                }
+                eprintln!("🔁 arecord 已退出或卡死，1s 后自动重拉");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
         });
 
-        self.arecord_thread.lock().await.replace(arecord_thread);
         self.read_thread.lock().await.replace(read_thread);
 
         *state = State::Recording;
